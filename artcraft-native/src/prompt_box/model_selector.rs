@@ -1,11 +1,12 @@
 //! The embedded model selector (`ClassyModelSelector variant="embedded"`): a pill with the
-//! maker's logo and the model's name, opening "Select Model". Long lists group by family, each
-//! family opening a flyout of its variants on hover. Models that run on more than one provider
-//! show the provider's logo, and hovering them opens "Select Provider".
+//! maker's logo and the model's name, opening "Select Model". Long lists group by family, and
+//! clicking a family lists its variants under it. Models that run on more than one provider show
+//! the provider's logo, and hovering them opens "Select Provider" under the row. Both lists are
+//! drawn inside the popup: a click in a separate layer would close the popup instead of choosing.
 
 use std::collections::HashMap;
 
-use egui::{Align2, Id, Order, Popup, Rect, Stroke, Ui, pos2, vec2};
+use egui::{Id, Popup, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::backend::providers::Provider;
 use crate::models::{self, ModelInfo};
@@ -15,8 +16,6 @@ use crate::ui::widgets::{self, Leading, RowLead};
 use crate::ui::{creator_icons, icons};
 
 const PANEL_WIDTH: f32 = 280.0;
-const FLYOUT_WIDTH: f32 = 300.0;
-const PROVIDER_FLYOUT_WIDTH: f32 = 220.0;
 /// Hovering a model this long opens its providers (`providerTooltipDelayMs`).
 const PROVIDER_DELAY_SECS: f64 = 0.3;
 
@@ -40,41 +39,46 @@ pub fn model_selector(ui: &mut Ui, id: Id, models: &[ModelInfo], selected: Optio
   let resp = resp.inner.on_hover_text("Model");
   let rows = Rows { id, selected, show_badges, providers };
   let mut picked = None;
-  let hovered_family_id = id.with("family");
+  let expanded_family_id = id.with("family");
   pickers::popover(&resp, popup_id, |ui| {
-    ui.set_width(PANEL_WIDTH);
-    widgets::menu_header(ui, "Select Model");
     let max_h = ui.ctx().content_rect().height() * 0.6;
+    ui.set_width(PANEL_WIDTH);
+    // The popup's area is sized from the last frame, so a list that grows (a family's variants,
+    // a model's providers) needs the full height allowance again or the scroll area keeps the
+    // old, shorter viewport and clips what was just opened.
+    ui.set_max_height(max_h);
+    widgets::menu_header(ui, "Select Model");
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| match models::grouped(models) {
       Some(families) => {
-        let mut hovered: Option<String> = ui.data(|d| d.get_temp(hovered_family_id));
+        let mut expanded: Option<String> = ui.data(|d| d.get_temp::<Option<String>>(expanded_family_id)).flatten();
         for family in &families {
           let contains_selected = selected.is_some_and(|s| family.models.iter().any(|m| m.id == s.id));
           let first = family.models[0];
           let tex = creator_icons::texture(ui.ctx(), &first.creator);
           let subtitle = if contains_selected { selected.map(|s| s.name.as_str()) } else { None };
-          let is_open = hovered.as_deref() == Some(family.name.as_str());
           if family.models.len() == 1 {
-            let (row_hovered, pick) = rows.row(ui, first);
-            if row_hovered {
-              hovered = None;
-            }
+            let (_, pick) = rows.row(ui, first);
             if pick.is_some() {
               picked = pick;
             }
             continue;
           }
+          let is_open = expanded.as_deref() == Some(family.name.as_str());
           let row = widgets::menu_row(ui, RowLead::Logo(&tex), &family.name, subtitle, false, true, is_open);
-          if row.hovered() || row.clicked() {
-            hovered = Some(family.name.clone());
+          if row.clicked() {
+            expanded = if is_open { None } else { Some(family.name.clone()) };
           }
-          if hovered.as_deref() == Some(family.name.as_str()) {
-            if let Some(pick) = rows.family_flyout(ui, row.rect, &family.name, &family.models) {
-              picked = Some(pick);
-            }
+          if is_open {
+            ui.indent(("variants", &family.name), |ui| {
+              for m in &family.models {
+                if let (_, Some(pick)) = rows.row(ui, m) {
+                  picked = Some(pick);
+                }
+              }
+            });
           }
         }
-        ui.data_mut(|d| d.insert_temp(hovered_family_id, hovered));
+        ui.data_mut(|d| d.insert_temp(expanded_family_id, expanded));
       },
       None => {
         for m in models {
@@ -88,7 +92,7 @@ pub fn model_selector(ui: &mut Ui, id: Id, models: &[ModelInfo], selected: Optio
   if picked.is_some() {
     Popup::close_id(ui.ctx(), popup_id);
     ui.data_mut(|d| {
-      d.remove::<Option<String>>(hovered_family_id);
+      d.remove::<Option<String>>(expanded_family_id);
       d.remove::<Option<(String, f64)>>(id.with("provider-hover"));
     });
   }
@@ -104,25 +108,8 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-  /// A family's variants, to the right of its row.
-  fn family_flyout(&self, ui: &Ui, row: Rect, family: &str, list: &[&ModelInfo]) -> Option<Pick> {
-    let mut picked = None;
-    egui::Area::new(self.id.with(("flyout", family))).order(Order::Tooltip).pivot(Align2::LEFT_TOP).fixed_pos(pos2(row.right() + 10.0, row.top() - 32.0)).show(ui.ctx(), |ui| {
-      widgets::popover_frame().show(ui, |ui| {
-        ui.set_width(FLYOUT_WIDTH);
-        widgets::menu_header(ui, family);
-        for m in list {
-          if let (_, Some(pick)) = self.row(ui, m) {
-            picked = Some(pick);
-          }
-        }
-      });
-    });
-    picked
-  }
-
   /// One model: logo tile, name, description (and capability badges for video), and the
-  /// provider chip and flyout for models with a choice. Returns whether the row is hovered, and
+  /// provider chip and choices for models with a choice. Returns whether the row is hovered, and
   /// a pick.
   fn row(&self, ui: &mut Ui, m: &ModelInfo) -> (bool, Option<Pick>) {
     let tex = creator_icons::texture(ui.ctx(), &m.creator);
@@ -157,9 +144,20 @@ impl Rows<'_> {
     }
     let mut picked = row.clicked().then(|| (m.id.clone(), None));
     if open {
-      if let Some(provider) = provider_flyout(ui, self.id.with(("providers", &m.id)), row.rect, allowed, current) {
-        picked = Some((m.id.clone(), Some(provider)));
-      }
+      ui.indent(("providers", &m.id), |ui| {
+        widgets::menu_header(ui, "Select Provider");
+        for &provider in allowed {
+          let tex = creator_icons::texture(ui.ctx(), provider.icon());
+          let selected = provider == current;
+          let resp = widgets::menu_row(ui, RowLead::SmallLogo(&tex), provider.label(), None, selected, false, false);
+          if selected {
+            ui.painter().vline(resp.rect.left() + 1.5, resp.rect.y_range(), Stroke::new(3.0, theme::ACCENT));
+          }
+          if resp.clicked() {
+            picked = Some((m.id.clone(), Some(provider)));
+          }
+        }
+      });
     }
     (row.hovered(), picked)
   }
@@ -172,29 +170,6 @@ fn provider_chip(ui: &Ui, row: Rect, provider: Provider, selected: bool) {
   ui.painter().rect_filled(chip, theme::RADIUS, fill);
   let tex = creator_icons::texture(ui.ctx(), provider.icon());
   egui::Image::new(&tex).tint(theme::INK).paint_at(ui, Rect::from_center_size(chip.center(), vec2(12.0, 12.0)));
-}
-
-/// "Select Provider" (`ProviderTooltipContent`), to the right of a model's row.
-fn provider_flyout(ui: &Ui, id: Id, row: Rect, allowed: &[Provider], current: Provider) -> Option<Provider> {
-  let mut picked = None;
-  egui::Area::new(id).order(Order::Tooltip).pivot(Align2::LEFT_TOP).fixed_pos(pos2(row.right() + 10.0, row.top() - 32.0)).show(ui.ctx(), |ui| {
-    widgets::popover_frame().show(ui, |ui| {
-      ui.set_width(PROVIDER_FLYOUT_WIDTH);
-      widgets::menu_header(ui, "Select Provider");
-      for &provider in allowed {
-        let tex = creator_icons::texture(ui.ctx(), provider.icon());
-        let selected = provider == current;
-        let resp = widgets::menu_row(ui, RowLead::SmallLogo(&tex), provider.label(), None, selected, false, false);
-        if selected {
-          ui.painter().vline(resp.rect.left() + 1.5, resp.rect.y_range(), Stroke::new(3.0, theme::ACCENT));
-        }
-        if resp.clicked() {
-          picked = Some(provider);
-        }
-      }
-    });
-  });
-  picked
 }
 
 /// The video picker's capability badges ("Audio Support", "Start/End", "Reference").

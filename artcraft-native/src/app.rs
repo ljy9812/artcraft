@@ -141,6 +141,8 @@ pub struct ArtcraftApp {
   next_poll: f64,
   next_credits: f64,
   models_retry_at: Option<f64>,
+  /// A saved choice changed this frame; write it before the next frame.
+  persist_now: bool,
 }
 
 impl ArtcraftApp {
@@ -218,6 +220,7 @@ impl ArtcraftApp {
       next_poll: 0.0,
       next_credits: CREDITS_INTERVAL,
       models_retry_at: None,
+      persist_now: false,
       backend,
     };
     app.restore_provider_jobs();
@@ -834,16 +837,28 @@ impl ArtcraftApp {
 
   fn apply_shell_action(&mut self, action: ShellAction) {
     match action {
-      ShellAction::Navigate(page) => self.navigate(page),
-      ShellAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+      ShellAction::Navigate(page) => {
+        self.navigate(page);
+        self.persist_now = true;
+      },
+      ShellAction::ToggleSidebar => {
+        self.sidebar_open = !self.sidebar_open;
+        self.persist_now = true;
+      },
       ShellAction::SignIn => self.open_login(),
       ShellAction::SignOut => {
         self.backend.logout();
         self.settings_open = false;
       },
       ShellAction::OpenSettings => self.settings_open = true,
-      ShellAction::SetViewMode(mode) => self.view_mode = mode,
-      ShellAction::SetAutoplay(on) => self.autoplay = on,
+      ShellAction::SetViewMode(mode) => {
+        self.view_mode = mode;
+        self.persist_now = true;
+      },
+      ShellAction::SetAutoplay(on) => {
+        self.autoplay = on;
+        self.persist_now = true;
+      },
       ShellAction::ToggleSelect => {
         if let Some(key) = self.page_feed() {
           let feed = self.feed_mut(key);
@@ -1166,18 +1181,32 @@ impl ArtcraftApp {
   }
 }
 
+impl ArtcraftApp {
+  fn store(&self, storage: &mut dyn eframe::Storage) {
+    let saved = Saved { page: self.page, enter_to_generate: self.enter_to_generate, view_mode: self.view_mode, autoplay: self.autoplay, sidebar_open: self.sidebar_open, image: self.image.settings.clone(), video: self.video.settings.clone(), audio: self.audio.settings.clone() };
+    eframe::set_value(storage, STORAGE_KEY, &saved);
+  }
+}
+
 impl eframe::App for ArtcraftApp {
   fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
     self.tick(ctx);
   }
 
   fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-    self.draw(ui, Some(frame));
+    self.draw(ui, Some(&*frame));
+    // A shell choice is written at once: the app can be closed from the system without an
+    // orderly exit, so waiting for the periodic save would lose it.
+    if std::mem::take(&mut self.persist_now) {
+      if let Some(storage) = frame.storage_mut() {
+        self.store(storage);
+        storage.flush();
+      }
+    }
   }
 
   fn save(&mut self, storage: &mut dyn eframe::Storage) {
-    let saved = Saved { page: self.page, enter_to_generate: self.enter_to_generate, view_mode: self.view_mode, autoplay: self.autoplay, sidebar_open: self.sidebar_open, image: self.image.settings.clone(), video: self.video.settings.clone(), audio: self.audio.settings.clone() };
-    eframe::set_value(storage, STORAGE_KEY, &saved);
+    self.store(storage);
   }
 
   fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
